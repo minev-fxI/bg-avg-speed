@@ -19,10 +19,6 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.speech.tts.TextToSpeech;
 
-import java.io.BufferedReader;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 
@@ -31,6 +27,7 @@ public class SpeedMonitorService extends Service implements LocationListener {
     public static final String ACTION_START = "com.bg.avgspeed.START";
     public static final String ACTION_STOP = "com.bg.avgspeed.STOP";
     public static final String ACTION_SIMULATE = "com.bg.avgspeed.SIMULATE";
+    public static final String ACTION_RELOAD_SECTIONS = "com.bg.avgspeed.RELOAD";
 
     private static final String CHANNEL_ID = "bg_avg_speed_channel";
     private static final int NOTIF_ID = 1001;
@@ -61,7 +58,7 @@ public class SpeedMonitorService extends Service implements LocationListener {
     public void onCreate() {
         super.onCreate();
         createNotificationChannel();
-        loadedSections = AverageSpeedEngine.loadFromJson(readAssetFile("sections.json"));
+        loadedSections = AverageSpeedEngine.loadFromJson(SectionRepository.loadSectionsJson(this));
         engine = new AverageSpeedEngine(loadedSections);
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
 
@@ -83,7 +80,18 @@ public class SpeedMonitorService extends Service implements LocationListener {
             return START_NOT_STICKY;
         }
 
-        Notification notif = buildNotification("Търсене на тол рамка (" + loadedSections.size() + " заредени)");
+        if (ACTION_RELOAD_SECTIONS.equals(action)) {
+            loadedSections = AverageSpeedEngine.loadFromJson(SectionRepository.loadSectionsJson(this));
+            engine.reloadSections(loadedSections);
+            if (!isRunning) {
+                stopSelf();
+            } else {
+                updateNotification("Обновено: " + loadedSections.size() + " отсечки заредени");
+            }
+            return isRunning ? START_STICKY : START_NOT_STICKY;
+        }
+
+        Notification notif = buildNotification("Активно (" + loadedSections.size() + " отсечки заредени)");
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
         } else {
@@ -101,7 +109,6 @@ public class SpeedMonitorService extends Service implements LocationListener {
             startGpsUpdates();
         }
 
-        notifyUi(new AverageSpeedEngine.TelemetryUpdate(false, "", 0, 0, 0, 0, 0, null));
         return START_STICKY;
     }
 
@@ -110,6 +117,14 @@ public class SpeedMonitorService extends Service implements LocationListener {
             return;
         }
         try {
+            Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+            if (last == null) {
+                last = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+            }
+            if (last != null) {
+                handleUpdate(engine.onGpsUpdate(
+                        last.getLatitude(), last.getLongitude(), 0.0, 0.0, System.currentTimeMillis()));
+            }
             locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this);
         } catch (Exception ignored) {
         }
@@ -128,6 +143,9 @@ public class SpeedMonitorService extends Service implements LocationListener {
         isSimulating = true;
         final AverageSpeedEngine.Section s = loadedSections.get(0);
         final long startTime = System.currentTimeMillis();
+        final int approachTicks = 4; // стартира ~1.4 км ПРЕДИ входната рамка
+        final double rad = Math.toRadians(s.entryHeading);
+        final double cosLat = Math.cos(Math.toRadians(s.startLat));
         final int[] tick = {0};
         final double[] progress = {0.0};
 
@@ -136,24 +154,31 @@ public class SpeedMonitorService extends Service implements LocationListener {
             public void run() {
                 if (!isSimulating) return;
 
-                // Първата половина караме бързо (155 км/ч), после намаляваме (120 км/ч)
-                double speedKmh = (tick[0] < 6) ? 155.0 : 120.0;
-                double simTimeMs = startTime + (tick[0] * 10000L); // 10 сек виртуално време на тик
+                long simTimeMs = startTime + (tick[0] * 10000L);
+                double lat, lng, speedKmh;
 
-                if (tick[0] > 0) {
-                    double stepDist = (speedKmh / 3.6) * 10.0;
-                    progress[0] = Math.min(1.0, progress[0] + (stepDist / s.officialLengthMeters));
+                if (tick[0] < approachTicks) {
+                    speedKmh = 130.0;
+                    double distBeforeStart = (approachTicks - tick[0]) * 360.0;
+                    lat = s.startLat - (distBeforeStart * Math.cos(rad)) / 111320.0;
+                    lng = s.startLng - (distBeforeStart * Math.sin(rad)) / (111320.0 * cosLat);
+                } else {
+                    int insideTick = tick[0] - approachTicks;
+                    speedKmh = (insideTick < 6) ? 155.0 : 120.0;
+                    if (insideTick > 0) {
+                        double stepDist = (speedKmh / 3.6) * 10.0;
+                        progress[0] = Math.min(1.0, progress[0] + (stepDist / s.officialLengthMeters));
+                    }
+                    lat = s.startLat + (s.endLat - s.startLat) * progress[0];
+                    lng = s.startLng + (s.endLng - s.startLng) * progress[0];
                 }
 
-                double lat = s.startLat + (s.endLat - s.startLat) * progress[0];
-                double lng = s.startLng + (s.endLng - s.startLng) * progress[0];
-
                 AverageSpeedEngine.TelemetryUpdate upd = engine.onGpsUpdate(
-                        lat, lng, speedKmh, s.entryHeading, (long) simTimeMs);
+                        lat, lng, speedKmh, s.entryHeading, simTimeMs);
                 handleUpdate(upd);
 
                 tick[0]++;
-                if (progress[0] < 1.0 && tick[0] < 30) {
+                if (progress[0] < 1.0 && tick[0] < 40) {
                     mainHandler.postDelayed(this, 1000L);
                 } else {
                     isSimulating = false;
@@ -173,7 +198,7 @@ public class SpeedMonitorService extends Service implements LocationListener {
     @Override
     public void onLocationChanged(Location loc) {
         if (isSimulating) return;
-        if (loc.hasAccuracy() && loc.getAccuracy() > 30f) return;
+        if (loc.hasAccuracy() && loc.getAccuracy() > 35f) return;
 
         double speedKmh = loc.hasSpeed() ? loc.getSpeed() * 3.6 : 0.0;
         double bearing = loc.hasBearing() ? loc.getBearing() : 0.0;
@@ -187,16 +212,24 @@ public class SpeedMonitorService extends Service implements LocationListener {
         if (upd.alertMessage != null) {
             speak(upd.alertMessage);
         }
-        String notifText = upd.isTracking
-                ? String.format(Locale.US, "Средна: %.0f км/ч | Безопасна: %.0f | Остават %.1f км",
-                upd.currentAvgKmh, upd.maxSafeSpeedKmh, upd.remainingMeters / 1000.0)
-                : String.format(Locale.US, "Активно (%.0f км/ч) — търсене на рамка", upd.currentSpeedKmh);
-
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm != null) {
-            nm.notify(NOTIF_ID, buildNotification(notifText));
+        String notifText;
+        if (upd.isTracking) {
+            notifText = String.format(Locale.US, "Средна: %.0f км/ч | Безопасна: %.0f | Остават %.1f км",
+                    upd.currentAvgKmh, upd.maxSafeSpeedKmh, upd.remainingMeters / 1000.0);
+        } else if (upd.nextGantryMeters >= 0) {
+            notifText = String.format(Locale.US, "Следваща рамка след %.1f км | %.0f км/ч",
+                    upd.nextGantryMeters / 1000.0, upd.currentSpeedKmh);
+        } else {
+            notifText = String.format(Locale.US, "Активно (%.0f км/ч) — няма близка рамка", upd.currentSpeedKmh);
         }
+
+        updateNotification(notifText);
         notifyUi(upd);
+    }
+
+    private void updateNotification(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(NOTIF_ID, buildNotification(text));
     }
 
     private void notifyUi(AverageSpeedEngine.TelemetryUpdate upd) {
@@ -219,7 +252,8 @@ public class SpeedMonitorService extends Service implements LocationListener {
         stopGpsUpdates();
         isRunning = false;
         lastUpdate = null;
-        notifyUi(new AverageSpeedEngine.TelemetryUpdate(false, "", 0, 0, 0, 0, 0, "Замерването е спряно."));
+        notifyUi(new AverageSpeedEngine.TelemetryUpdate(false, "", 0, 0, 0, 0, 0,
+                "Замерването е спряно.", 0, 0, 0, "", -1));
     }
 
     @Override
@@ -256,16 +290,5 @@ public class SpeedMonitorService extends Service implements LocationListener {
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
-    }
-
-    private String readAssetFile(String filename) {
-        StringBuilder sb = new StringBuilder();
-        try (InputStream is = getAssets().open(filename);
-             BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
-        } catch (Exception ignored) {
-        }
-        return sb.toString();
     }
 }
