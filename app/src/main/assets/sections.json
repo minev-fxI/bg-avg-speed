@@ -1,0 +1,13 @@
+[
+  {
+    "id": "demo_trakia_5km",
+    "name": "ДЕМО: Тестова магистрала (5 км)",
+    "startLat": 42.600000,
+    "startLng": 23.600000,
+    "endLat": 42.600000,
+    "endLng": 23.661020,
+    "entryHeading": 90.0,
+    "officialLengthMeters": 5000,
+    "limitKmh": 140
+  }
+]
