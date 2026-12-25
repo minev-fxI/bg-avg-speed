@@ -2,6 +2,7 @@ package com.bg.avgspeed;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -41,10 +42,17 @@ public class AverageSpeedEngine {
         public final double remainingMeters;
         public final int limitKmh;
         public final String alertMessage;
+        public final double lat;
+        public final double lng;
+        public final double bearingDeg;
+        public final String nextSectionName;
+        public final double nextGantryMeters; // -1 ако няма близка рамка
 
         public TelemetryUpdate(boolean isTracking, String sectionName, double currentSpeedKmh,
                                double currentAvgKmh, double maxSafeSpeedKmh,
-                               double remainingMeters, int limitKmh, String alertMessage) {
+                               double remainingMeters, int limitKmh, String alertMessage,
+                               double lat, double lng, double bearingDeg,
+                               String nextSectionName, double nextGantryMeters) {
             this.isTracking = isTracking;
             this.sectionName = sectionName;
             this.currentSpeedKmh = currentSpeedKmh;
@@ -53,6 +61,11 @@ public class AverageSpeedEngine {
             this.remainingMeters = remainingMeters;
             this.limitKmh = limitKmh;
             this.alertMessage = alertMessage;
+            this.lat = lat;
+            this.lng = lng;
+            this.bearingDeg = bearingDeg;
+            this.nextSectionName = nextSectionName;
+            this.nextGantryMeters = nextGantryMeters;
         }
     }
 
@@ -60,9 +73,11 @@ public class AverageSpeedEngine {
     private static final double HEADING_TOLERANCE_DEG = 45.0;
     private static final double MIN_TRIGGER_SPEED_KMH = 20.0;
     private static final double OFF_ROUTE_CANCEL_METERS = 1500.0;
+    private static final double MAX_UPCOMING_RANGE_METERS = 50000.0;
+    private static final double PRE_WARN_DISTANCE_METERS = 1000.0;
     private static final long OVERSPEED_ALERT_COOLDOWN_MS = 15000L;
 
-    private final List<Section> sections;
+    private List<Section> sections;
     private Section activeSection = null;
     private long entryTimestampMs = 0;
     private long lastTimestampMs = 0;
@@ -70,9 +85,15 @@ public class AverageSpeedEngine {
     private double lastLat = 0, lastLng = 0;
     private double distanceCoveredMeters = 0;
     private double minDistanceToEndMeters = Double.MAX_VALUE;
+    private String lastWarnedSectionId = "";
 
     public AverageSpeedEngine(List<Section> sections) {
-        this.sections = sections;
+        this.sections = new ArrayList<>(sections);
+    }
+
+    public synchronized void reloadSections(List<Section> newSections) {
+        this.sections = new ArrayList<>(newSections);
+        reset();
     }
 
     public static List<Section> loadFromJson(String jsonText) {
@@ -98,46 +119,48 @@ public class AverageSpeedEngine {
         return list;
     }
 
-    public void reset() {
+    public synchronized void reset() {
         activeSection = null;
         entryTimestampMs = 0;
         lastTimestampMs = 0;
         lastOverspeedAlertMs = 0;
         distanceCoveredMeters = 0;
         minDistanceToEndMeters = Double.MAX_VALUE;
+        lastWarnedSectionId = "";
     }
 
-    public TelemetryUpdate onGpsUpdate(double lat, double lng, double speedKmh,
-                                       double bearingDeg, long timestampMs) {
+    public synchronized TelemetryUpdate onGpsUpdate(double lat, double lng, double speedKmh,
+                                                    double bearingDeg, long timestampMs) {
         if (activeSection == null) {
-            if (speedKmh < MIN_TRIGGER_SPEED_KMH) {
-                return idleState(speedKmh, null);
-            }
-            for (Section s : sections) {
-                double distToStart = haversineMeters(lat, lng, s.startLat, s.startLng);
-                if (distToStart <= TRIGGER_RADIUS_METERS &&
-                    angleDiff(bearingDeg, s.entryHeading) <= HEADING_TOLERANCE_DEG) {
+            if (speedKmh >= MIN_TRIGGER_SPEED_KMH) {
+                for (Section s : sections) {
+                    double distToStart = haversineMeters(lat, lng, s.startLat, s.startLng);
+                    if (distToStart <= TRIGGER_RADIUS_METERS &&
+                        angleDiff(bearingDeg, s.entryHeading) <= HEADING_TOLERANCE_DEG) {
 
-                    activeSection = s;
-                    entryTimestampMs = timestampMs;
-                    lastTimestampMs = timestampMs;
-                    lastOverspeedAlertMs = 0;
-                    lastLat = lat;
-                    lastLng = lng;
-                    distanceCoveredMeters = 0;
-                    minDistanceToEndMeters = haversineMeters(lat, lng, s.endLat, s.endLng);
+                        activeSection = s;
+                        entryTimestampMs = timestampMs;
+                        lastTimestampMs = timestampMs;
+                        lastOverspeedAlertMs = 0;
+                        lastLat = lat;
+                        lastLng = lng;
+                        distanceCoveredMeters = 0;
+                        minDistanceToEndMeters = haversineMeters(lat, lng, s.endLat, s.endLng);
+                        lastWarnedSectionId = s.id;
 
-                    return new TelemetryUpdate(true, s.name, speedKmh, speedKmh, s.limitKmh,
-                            s.officialLengthMeters, s.limitKmh,
-                            "Влязохте в отсечка. Лимит " + s.limitKmh + " километра в час.");
+                        return new TelemetryUpdate(true, s.name, speedKmh, speedKmh, s.limitKmh,
+                                s.officialLengthMeters, s.limitKmh,
+                                "Влязохте в отсечка. Лимит " + s.limitKmh + " километра в час.",
+                                lat, lng, bearingDeg, "", -1);
+                    }
                 }
             }
-            return idleState(speedKmh, null);
+            return buildIdleWithNearest(lat, lng, speedKmh, bearingDeg, null);
         }
 
         double stepMeters = haversineMeters(lastLat, lastLng, lat, lng);
         double dtSec = Math.max(0.5, (timestampMs - lastTimestampMs) / 1000.0);
-        if (stepMeters / dtSec < 100.0) { // филтър против нереални GPS скокове (>360 км/ч)
+        if (stepMeters / dtSec < 100.0) {
             distanceCoveredMeters += stepMeters;
         }
         lastLat = lat;
@@ -152,14 +175,15 @@ public class AverageSpeedEngine {
             String msg = String.format(Locale.US,
                     "Край на отсечката. Средна скорост %.1f км/ч.", finalAvg);
             activeSection = null;
-            return idleState(speedKmh, msg);
+            return buildIdleWithNearest(lat, lng, speedKmh, bearingDeg, msg);
         }
 
         if (distToEnd < minDistanceToEndMeters) {
             minDistanceToEndMeters = distToEnd;
         } else if (distToEnd - minDistanceToEndMeters > OFF_ROUTE_CANCEL_METERS) {
             activeSection = null;
-            return idleState(speedKmh, "Излязохте от маршрута. Замерването е спряно.");
+            return buildIdleWithNearest(lat, lng, speedKmh, bearingDeg,
+                    "Излязохте от маршрута. Замерването е спряно.");
         }
 
         double remainingMeters = Math.max(0.0, activeSection.officialLengthMeters - distanceCoveredMeters);
@@ -188,11 +212,62 @@ public class AverageSpeedEngine {
         }
 
         return new TelemetryUpdate(true, activeSection.name, speedKmh, currentAvgKmh,
-                maxSafeSpeedKmh, remainingMeters, activeSection.limitKmh, alert);
+                maxSafeSpeedKmh, remainingMeters, activeSection.limitKmh, alert,
+                lat, lng, bearingDeg, "", -1);
     }
 
-    private TelemetryUpdate idleState(double speedKmh, String msg) {
-        return new TelemetryUpdate(false, "", speedKmh, 0, 0, 0, 0, msg);
+    private TelemetryUpdate buildIdleWithNearest(double lat, double lng, double speedKmh,
+                                                 double bearingDeg, String explicitAlert) {
+        Section bestAhead = null;
+        double bestAheadDist = Double.MAX_VALUE;
+        Section bestAny = null;
+        double bestAnyDist = Double.MAX_VALUE;
+
+        if (lat != 0 || lng != 0) {
+            for (Section s : sections) {
+                double dist = haversineMeters(lat, lng, s.startLat, s.startLng);
+                if (dist > MAX_UPCOMING_RANGE_METERS) continue;
+
+                if (dist < bestAnyDist) {
+                    bestAnyDist = dist;
+                    bestAny = s;
+                }
+
+                if (speedKmh >= 15.0) {
+                    double bearingToGantry = calcBearing(lat, lng, s.startLat, s.startLng);
+                    if (angleDiff(bearingDeg, s.entryHeading) <= 60.0 &&
+                        angleDiff(bearingDeg, bearingToGantry) <= 75.0 &&
+                        dist < bestAheadDist) {
+                        bestAheadDist = dist;
+                        bestAhead = s;
+                    }
+                }
+            }
+        }
+
+        Section chosen = (bestAhead != null) ? bestAhead : bestAny;
+        double chosenDist = (bestAhead != null) ? bestAheadDist : (bestAny != null ? bestAnyDist : -1);
+        String chosenName = (chosen != null) ? chosen.name : "";
+
+        String alert = explicitAlert;
+        if (alert == null && bestAhead != null && bestAheadDist <= PRE_WARN_DISTANCE_METERS
+                && bestAheadDist > TRIGGER_RADIUS_METERS
+                && !bestAhead.id.equals(lastWarnedSectionId)) {
+            lastWarnedSectionId = bestAhead.id;
+            alert = "След по-малко от километър започва отсечка за средна скорост. Лимит " + bestAhead.limitKmh;
+        }
+
+        return new TelemetryUpdate(false, "", speedKmh, 0, 0, 0, 0, alert,
+                lat, lng, bearingDeg, chosenName, chosenDist);
+    }
+
+    public static double calcBearing(double lat1, double lon1, double lat2, double lon2) {
+        double p1 = Math.toRadians(lat1);
+        double p2 = Math.toRadians(lat2);
+        double dl = Math.toRadians(lon2 - lon1);
+        double y = Math.sin(dl) * Math.cos(p2);
+        double x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+        return (Math.toDegrees(Math.atan2(y, x)) + 360.0) % 360.0;
     }
 
     public static double haversineMeters(double lat1, double lon1, double lat2, double lon2) {
