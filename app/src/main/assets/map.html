@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  html, body, #map { margin: 0; padding: 0; width: 100%; height: 100%; background: #0D1117; }
+  .leaflet-control-attribution { font-size: 9px; background: rgba(13,17,23,0.7) !important; color: #64748B !important; }
+  .leaflet-control-attribution a { color: #94A3B8 !important; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script>
+  const map = L.map('map', { zoomControl: false }).setView([42.7339, 25.4858], 7);
+
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    maxZoom: 18,
+    subdomains: 'abcd',
+    attribution: '&copy; OSM &copy; CARTO'
+  }).addTo(map);
+
+  const sectionsLayer = L.layerGroup().addTo(map);
+  let userMarker = null;
+  let userHalo = null;
+  let hasCenteredUser = false;
+
+  window.setSections = function(sections) {
+    sectionsLayer.clearLayers();
+    if (!Array.isArray(sections)) return;
+
+    sections.forEach(s => {
+      L.polyline([[s.startLat, s.startLng], [s.endLat, s.endLng]], {
+        color: '#38BDF8',
+        weight: 4,
+        opacity: 0.75,
+        dashArray: '8, 6'
+      }).addTo(sectionsLayer);
+
+      L.circleMarker([s.startLat, s.startLng], {
+        radius: 6,
+        color: '#22C55E',
+        fillColor: '#22C55E',
+        fillOpacity: 0.95,
+        weight: 2
+      }).bindPopup('<b>Вход:</b> ' + s.name + '<br>Лимит: ' + s.limitKmh + ' км/ч')
+        .addTo(sectionsLayer);
+
+      L.circleMarker([s.endLat, s.endLng], {
+        radius: 5,
+        color: '#EF4444',
+        fillColor: '#EF4444',
+        fillOpacity: 0.85,
+        weight: 2
+      }).bindPopup('<b>Изход:</b> ' + s.name)
+        .addTo(sectionsLayer);
+    });
+  };
+
+  window.updateUser = function(lat, lng, bearing, isTracking) {
+    if (!lat && !lng) return;
+    const color = isTracking ? '#FBBF24' : '#38BDF8';
+
+    if (!userMarker) {
+      userHalo = L.circleMarker([lat, lng], {
+        radius: 16,
+        color: color,
+        fillColor: color,
+        fillOpacity: 0.22,
+        weight: 0
+      }).addTo(map);
+
+      userMarker = L.circleMarker([lat, lng], {
+        radius: 7,
+        color: '#FFFFFF',
+        fillColor: color,
+        fillOpacity: 1,
+        weight: 3
+      }).addTo(map);
+    } else {
+      userHalo.setLatLng([lat, lng]).setStyle({ color: color, fillColor: color });
+      userMarker.setLatLng([lat, lng]).setStyle({ fillColor: color });
+    }
+
+    if (!hasCenteredUser) {
+      map.setView([lat, lng], 13);
+      hasCenteredUser = true;
+    } else {
+      map.panTo([lat, lng], { animate: true, duration: 0.5 });
+    }
+  };
+</script>
+</body>
+</html>
